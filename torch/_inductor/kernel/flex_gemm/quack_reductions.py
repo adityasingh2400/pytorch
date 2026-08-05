@@ -31,7 +31,6 @@ from torch._inductor.kernel.flex_gemm.constraints import (
     LOCAL_REDUCE_EXPLICIT_DTYPE_ERROR,
     LOCAL_REDUCE_GROUPED_RESHAPE_ERROR,
     LOCAL_REDUCE_INNERMOST_GROUPED_DIM_ERROR,
-    local_reduce_needs_physical_callbacks,
     LOCAL_REDUCE_PARTIAL_OUTPUT_CONTRACT_ERROR,
 )
 from torch._inductor.kernel.gemm_epilogue import (
@@ -40,6 +39,8 @@ from torch._inductor.kernel.gemm_epilogue import (
     NormalizedGetItem,
     NormalizedPrepareSoftmax,
     NormalizedReduction,
+    NormalizedSelect,
+    NormalizedSplit,
     NormalizedSqueeze,
     NormalizedView,
 )
@@ -47,6 +48,7 @@ from torch._inductor.kernel.gemm_epilogue_utils import statically_known_equal
 from torch._inductor.ops_handler import ReductionType
 from torch._inductor.shape_propagation import get_broadcasted_shape
 from torch._inductor.virtualized import V
+from torch.fx.experimental.symbolic_shapes import guard_int, has_guarding_hint
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -56,12 +58,7 @@ def normalize_shape(shape: Any) -> Any:
 
 @dataclasses.dataclass(frozen=True)
 class GroupedTensorSSALayout(GemmReductionGeometry):
-    """Describe a grouped M/N TensorSSA view inside the generated epilogue.
-
-    Attributes:
-        axis: GEMM output dimension being grouped: 0 for M, 1 for N.
-        group_size: Number of contiguous output elements reduced as one group.
-    """
+    """Describe a grouped M/N TensorSSA view inside the generated epilogue."""
 
     def fragment_group_size_expr(self, source: Any) -> str:
         """Return the local group size available in this epilogue fragment."""
@@ -89,7 +86,7 @@ class GroupedTensorSSALayout(GemmReductionGeometry):
 
     @property
     def needs_physical_combine(self) -> bool:
-        return local_reduce_needs_physical_callbacks(self.axis, self.group_size)
+        return self.needs_physical_callbacks
 
     @property
     def reduction_profile(self) -> str:
@@ -98,35 +95,95 @@ class GroupedTensorSSALayout(GemmReductionGeometry):
         return "((1, None, None), 1, 1)"
 
 
+def guarded_int(value: Any) -> int | None:
+    """Return an integer after guarding backed symbolic values."""
+    if isinstance(value, torch.fx.Node):
+        value = value.meta.get("val")
+    if isinstance(value, torch.SymInt):
+        if not has_guarding_hint(value):
+            return None
+        # TODO: Defer speculative guards if they become a meaningful source of
+        # recompilation.
+        return guard_int(value)
+    return value if isinstance(value, int) else None
+
+
+def _is_inferred_reshape_dim(value: Any) -> bool:
+    """Return whether a reshape dimension is the literal inferred-size marker."""
+    return isinstance(value, int) and value == -1
+
+
+def _guard_grouped_reshape_group(
+    shape: tuple[Any, ...], source_shape: tuple[Any, ...]
+) -> tuple[Any, ...]:
+    """Specialize a backed group dimension used to recognize a grouped reshape."""
+    if len(shape) != 3:
+        return shape
+    for group_index, kept_index in ((-1, 0), (-2, -1)):
+        if not _kept_dim_matches_source(shape[kept_index], source_shape[kept_index]):
+            continue
+        group_value = shape[group_index]
+        symbolic = (
+            group_value.meta.get("val")
+            if isinstance(group_value, torch.fx.Node)
+            else group_value
+        )
+        if not isinstance(symbolic, torch.SymInt):
+            continue
+        group = guarded_int(group_value)
+        if group is not None:
+            result = list(shape)
+            result[group_index] = group
+            return tuple(result)
+    return shape
+
+
 def _syntactic_grouped_tensor_layout(
     shape: tuple[Any, ...],
-) -> GroupedTensorSSALayout | None:
+) -> GemmReductionGeometry | None:
     """Match grouped-reshape syntax before validating source geometry."""
     if len(shape) not in (3, 4):
         return None
-    if isinstance(shape[-1], int) and shape[-1] > 0 and shape[-2] == -1:
-        return GroupedTensorSSALayout(group=shape[-1], axis=1)
-    if shape[-3] == -1 and isinstance(shape[-2], int) and shape[-2] > 0:
-        return GroupedTensorSSALayout(group=shape[-2], axis=0)
+    if (
+        isinstance(shape[-1], int)
+        and shape[-1] > 0
+        and _is_inferred_reshape_dim(shape[-2])
+    ):
+        return GemmReductionGeometry(group=shape[-1], axis=1)
+    if (
+        _is_inferred_reshape_dim(shape[-3])
+        and isinstance(shape[-2], int)
+        and shape[-2] > 0
+    ):
+        return GemmReductionGeometry(group=shape[-2], axis=0)
     return None
 
 
 def _group_count_matches_selected_dim(
-    group_count: Any, selected_size: Any, group: int
+    group_count: Any,
+    selected_size: Any,
+    group: int,
+    kept_size: Any,
 ) -> bool:
-    match group_count:
-        case -1:
-            return True
-        case _:
-            return statically_known_equal(
-                group_count * group, selected_size
-            ) or statically_known_equal(group_count, selected_size // group)
+    """Match a group count, allowing -1 to infer the selected source dimension."""
+    if _is_inferred_reshape_dim(group_count):
+        return True
+    return statically_known_equal(group_count * group, selected_size) or (
+        not _is_inferred_reshape_dim(kept_size)
+        and statically_known_equal(group_count, selected_size // group)
+    )
+
+
+def _kept_dim_matches_source(kept_size: Any, source_size: Any) -> bool:
+    return _is_inferred_reshape_dim(kept_size) or statically_known_equal(
+        kept_size, source_size
+    )
 
 
 def _grouped_layout_matches_source_shape(
     shape: tuple[Any, ...],
     source_shape: tuple[Any, ...],
-    layout: GroupedTensorSSALayout,
+    layout: GemmReductionGeometry,
 ) -> bool:
     """Require a 2-D GEMM output reshape to split exactly M or N."""
     if len(shape) != 3:
@@ -134,22 +191,22 @@ def _grouped_layout_matches_source_shape(
 
     m, n = source_shape
     match layout.axis, shape:
-        case 1, (kept_m, group_count, group) if group == layout.group_size:
-            return statically_known_equal(
+        case 1, (kept_m, group_count, group) if group == layout.group:
+            return _kept_dim_matches_source(
                 kept_m, m
-            ) and _group_count_matches_selected_dim(group_count, n, group)
-        case 0, (group_count, group, kept_n) if group == layout.group_size:
-            return statically_known_equal(
+            ) and _group_count_matches_selected_dim(group_count, n, group, kept_m)
+        case 0, (group_count, group, kept_n) if group == layout.group:
+            return _kept_dim_matches_source(
                 kept_n, n
-            ) and _group_count_matches_selected_dim(group_count, m, group)
+            ) and _group_count_matches_selected_dim(group_count, m, group, kept_n)
         case _:
             return False
 
 
 def grouped_tensor_layout(
     shape: Any, source_shape: Any | None = None
-) -> GroupedTensorSSALayout | None:
-    """Recognize exact grouped M/N reshapes for the local-reduction contract."""
+) -> GemmReductionGeometry | None:
+    """Recognize grouped M/N geometry, specializing backed group dimensions."""
     shape = normalize_shape(shape)
     if not isinstance(shape, tuple):
         return None
@@ -158,13 +215,14 @@ def grouped_tensor_layout(
     if source_shape is not None:
         source_shape = normalize_shape(source_shape)
         if isinstance(source_shape, tuple) and len(source_shape) == 2:
+            shape = _guard_grouped_reshape_group(shape, source_shape)
             candidates = []
             match shape:
                 case (*_, int(group)) if group > 0:
-                    candidates.append(GroupedTensorSSALayout(group=group, axis=1))
+                    candidates.append(GemmReductionGeometry(group=group, axis=1))
             match shape:
                 case (*_, int(group), _) if group > 0:
-                    candidates.append(GroupedTensorSSALayout(group=group, axis=0))
+                    candidates.append(GemmReductionGeometry(group=group, axis=0))
             for layout in candidates:
                 if _grouped_layout_matches_source_shape(shape, source_shape, layout):
                     return layout
@@ -359,6 +417,46 @@ def lower_view_or_reshape(
     return None
 
 
+def lower_grouped_n_split(
+    node: torch.fx.Node,
+    normalized: NormalizedSplit,
+    env: dict[torch.fx.Node, Any],
+    kernel: Any,
+    grouped_tensors: dict[torch.fx.Node, GroupedTensorSSALayout],
+) -> tuple[Any, ...] | None:
+    """Split an analyzed grouped-main value into per-lane TensorSSA values."""
+    layout = grouped_tensors.get(node)
+    if layout is None or layout.axis != 1:
+        return None
+    source = _cute_arg(normalized.source, env)
+    grouped = _generate_like(
+        kernel, f"{source}.reshape({layout.tensorssa_shape(source)})", source
+    )
+    return tuple(
+        _generate_like(
+            kernel,
+            f"{grouped}[((0, {index}, None), None, None)]",
+            grouped,
+        )
+        for index in range(layout.group)
+    )
+
+
+def lower_grouped_n_select(
+    normalized: NormalizedSelect,
+    index: int,
+    env: dict[torch.fx.Node, Any],
+    kernel: Any,
+) -> Any:
+    """Select one analysis-validated grouped-N TensorSSA lane."""
+    source = _cute_arg(normalized.source, env)
+    return _generate_like(
+        kernel,
+        f"{source}[((0, {index}, None), None, None)]",
+        source,
+    )
+
+
 def lower_full_scalar(node: torch.fx.Node) -> Any | None:
     if node.op != "call_function" or node.target is not torch.ops.aten.full.default:
         return None
@@ -415,7 +513,7 @@ def lower_prepare_softmax_online(
     if input_node not in grouped_tensors:
         raise NotImplementedError(LOCAL_REDUCE_PARTIAL_OUTPUT_CONTRACT_ERROR)
     layout = grouped_tensors[input_node]
-    if layout.needs_physical_combine:
+    if layout.needs_physical_callbacks:
         raise NotImplementedError(
             "unsupported FlexGEMM physical local reduction: prepare_softmax_online "
             "needs a multi-value generated physical reducer"
@@ -470,12 +568,10 @@ def lower_tensorssa_reduce(
         ReductionType, "sum" if reduction_type == "mean" else reduction_type
     )
     desc = tensorssa_reduction(reduction_name)
-    finalize_expr = (
-        f"value / {layout.group_size}.0" if reduction_type == "mean" else "value"
-    )
+    finalize_expr = f"value / {layout.group}.0" if reduction_type == "mean" else "value"
     source = _cute_arg(input_node, env)
-    needs_physical_combine = layout.needs_physical_combine
-    if needs_physical_combine:
+    needs_physical_callbacks = layout.needs_physical_callbacks
+    if needs_physical_callbacks:
         local_reduce_physical_reductions[node] = FlexGemmPhysicalReduction(
             desc.combine_expr, finalize_expr
         )
@@ -487,9 +583,9 @@ def lower_tensorssa_reduce(
         f"{source}.reduce({desc.cute_op}, init_val={desc.init_val}, reduction_profile={layout.reduction_profile})",
         source,
     )
-    if reduction_type == "mean" and not needs_physical_combine:
+    if reduction_type == "mean" and not needs_physical_callbacks:
         reduced = _generate_like(
-            kernel, f"{reduced} / {float(layout.group_size)!r}", reduced
+            kernel, f"{reduced} / {float(layout.group)!r}", reduced
         )
     keepdim_source, local_reduce_store_sources[node] = _keepdim_and_broadcast(
         kernel, reduced, layout, source

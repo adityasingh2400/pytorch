@@ -9,7 +9,7 @@ is stale and will fix up later on. See ``lower_quack_flex_gemm`` for the flow.
 from __future__ import annotations
 
 from functools import partial
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.utils._pytree as pytree
@@ -24,8 +24,15 @@ from torch.utils._ordered_set import OrderedSet
 from ... import ir
 from ...ir import IRNode, TensorBox
 from ...lowering import empty_strided, process_subgraph_nodes, register_lowering
+from ...utils import ceildiv, has_free_symbols
 from .constraints import (
+    FLEX_GEMM_CHUNKED_CONTIGUOUS_B_ERROR,
+    FLEX_GEMM_GROUPED_MAIN_CAPTURE_ERROR,
+    FLEX_GEMM_GROUPED_MAIN_COMPOSITION_ERROR,
     flex_gemm_local_reduce_config_error,
+    FlexGemmGroupedMainOutputTransform,
+    grouped_main_capture_supported,
+    grouped_main_output_config_supported,
     is_flex_gemm_partial_reduction_shape,
     LOCAL_REDUCE_AUX_OUTPUT_CONTRACT_ERROR,
     LOCAL_REDUCE_DENSE_MM_SCOPE_ERROR,
@@ -42,6 +49,10 @@ from .debug import (
     format_flex_gemm_selection,
     log_flex_gemm_artifact,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 
 def decompose_nvgemm_additive_gemm(graph_module: torch.fx.GraphModule) -> None:
@@ -229,12 +240,30 @@ def flex_gemm_autotune_view_input(node: ir.ReinterpretView) -> torch.Tensor:
     return torch.as_strided(base, sizes, strides, offset)
 
 
-def flex_gemm_config_keys_for_local_reduce(
+def filter_gemm_configs(
+    configs: Sequence[Any],
+    predicate: Callable[[Any], bool],
+    *,
+    explicit_config: dict[str, Any] | None,
+    explicit_error: str,
+    inferred_error: str,
+) -> tuple[Any, ...]:
+    """Filter configs while preserving explicit and inferred failure diagnostics."""
+    supported = tuple(config for config in configs if predicate(config))
+    if supported:
+        return supported
+    raise NotImplementedError(
+        explicit_error if explicit_config is not None else inferred_error
+    )
+
+
+def flex_gemm_config_keys(
     device,
     m: int,
     n: int,
     local_reduce_geometries: tuple[Any, ...],
     tuned: bool,
+    main_transform: FlexGemmGroupedMainOutputTransform | None = None,
     explicit_config: dict[str, Any] | None = None,
 ) -> tuple[tuple[Any, ...], ...]:
     """Select QuACK config keys after applying grouped-layout config constraints.
@@ -242,11 +271,19 @@ def flex_gemm_config_keys_for_local_reduce(
     Every grouped geometry constrains the config the same way, whether it backs
     a runtime local-reduce plan or a plan-less grouped TensorSSA fragment
     reshape in the generated epilogue: swap_ab reorients the accumulator
-    fragment and non-divisible tiles split groups across fragments, so either
-    would silently regroup the wrong elements. Explicit config fields constrain
-    the candidate set; untuned selection fills omitted fields from the normal
-    default, while tuned selection benchmarks the matches.
+    fragment and non-divisible tiles split groups across fragments. Contracted
+    main stores additionally require tile_n not to oversubscribe physical N and
+    a single CTA along N until QuACK predicates those layouts correctly. Explicit
+    config fields constrain the candidate set; untuned selection fills omitted
+    fields from the normal default, while tuned selection benchmarks the matches.
     """
+    if main_transform is not None:
+        main_transform.validate_quack(torch.cuda.get_device_capability(device)[0])
+        if has_free_symbols((n,)):
+            raise NotImplementedError(
+                "FlexGEMM grouped main outputs require statically known physical N"
+            )
+
     from torch._inductor.heuristics.template.flex_gemm import (
         candidate_gemm_configs_for_device,
         default_gemm_config_key,
@@ -262,36 +299,50 @@ def flex_gemm_config_keys_for_local_reduce(
     )
     if not tuned:
         default_key = default_gemm_config_key(device, m, n, candidate_configs)
+        default_config = gemm_config_from_key(default_key)
         if all(
             validate_flex_gemm_local_reduce_config(
-                gemm_config_from_key(default_key), geometry.group, geometry.axis
+                default_config, geometry.group, geometry.axis
             )
             for geometry in local_reduce_geometries
+        ) and (
+            main_transform is None
+            or grouped_main_output_config_supported(default_config, n)
         ):
             return (default_key,)
 
     configs = candidate_configs
-    for geometry in local_reduce_geometries:
-        configs = tuple(
-            config
-            for config in configs
-            if validate_flex_gemm_local_reduce_config(
-                config, geometry.group, geometry.axis
-            )
+    if main_transform is not None:
+        configs = filter_gemm_configs(
+            configs,
+            lambda config: grouped_main_output_config_supported(config, n),
+            explicit_config=explicit_config,
+            explicit_error=(
+                "FlexGEMM explicit QUACK config constraints are incompatible with "
+                "grouped main output"
+            ),
+            inferred_error=(
+                "FlexGEMM grouped main output physical N is smaller than every "
+                "validated QuACK tile_n"
+            ),
         )
-        if not configs:
-            if explicit_config is not None:
-                raise NotImplementedError(
-                    "FlexGEMM explicit QUACK config constraints are incompatible "
-                    f"with local reduction group={geometry.group}, axis={geometry.axis}"
-                )
-            raise NotImplementedError(
-                flex_gemm_local_reduce_config_error(
-                    candidate_configs,
-                    geometry.group,
-                    geometry.axis,
-                )
-            )
+    for geometry in local_reduce_geometries:
+        configs = filter_gemm_configs(
+            configs,
+            lambda config: validate_flex_gemm_local_reduce_config(
+                config, geometry.group, geometry.axis
+            ),
+            explicit_config=explicit_config,
+            explicit_error=(
+                "FlexGEMM explicit QUACK config constraints are incompatible with "
+                f"local reduction group={geometry.group}, axis={geometry.axis}"
+            ),
+            inferred_error=flex_gemm_local_reduce_config_error(
+                candidate_configs,
+                geometry.group,
+                geometry.axis,
+            ),
+        )
     if tuned:
         return tuple(gemm_config_key(config) for config in configs)
     return (gemm_config_key(configs[0]),)
@@ -355,6 +406,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         flex_gemm_epilogue_template,
         FlexGemmEpilogueConfig,
         FlexGemmEpilogueLocalReduceConfig,
+        FlexGemmEpilogueOutputConfig,
     )
     from torch._inductor.select_algorithm import autotune_select_algorithm
 
@@ -431,12 +483,17 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         lowering_name=subgraph.name,
         verbose=True,
     )
+    outputs = epilogue_analysis.outputs
     if (
         epilogue_analysis.required_geometries
         and gemm_op is not torch.ops.aten.mm.default
     ):
-        raise NotImplementedError(LOCAL_REDUCE_DENSE_MM_SCOPE_ERROR)
-    outputs = epilogue_analysis.outputs
+        error = (
+            FLEX_GEMM_GROUPED_MAIN_COMPOSITION_ERROR
+            if outputs.main_transform is not None
+            else LOCAL_REDUCE_DENSE_MM_SCOPE_ERROR
+        )
+        raise NotImplementedError(error)
     local_reduce_store = (
         None if outputs.local_reduce is None else outputs.local_reduce.store
     )
@@ -445,16 +502,34 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         raise NotImplementedError(
             "FlexGEMM generated epilogues require output metadata"
         )
-    output_size = ir.convert_shape_to_inductor(output_meta.shape)
+    logical_output_size = ir.convert_shape_to_inductor(output_meta.shape)
+    physical_output_size = [
+        *gemm_args[mat1_index].get_size()[:-1],
+        gemm_args[mat2_index].get_size()[-1],
+    ]
+    main_transform = outputs.main_transform
+    if (
+        main_transform is not None
+        and main_transform.chunked
+        and gemm_args[mat2_index].get_stride()[-1] == 1
+    ):
+        raise NotImplementedError(FLEX_GEMM_CHUNKED_CONTIGUOUS_B_ERROR)
     aux_metas = validate_flex_gemm_aux_outputs(
-        gemm_op, outputs.aux_outputs, output_size
+        gemm_op, outputs.aux_outputs, physical_output_size
     )
     local_reduce_metas = flex_gemm_local_reduce_metas(outputs.local_reduce)
+    output_stride = ir.convert_shape_to_inductor(output_meta.stride())
+    if main_transform is not None:
+        # Grouped-main uses TMA stores, whose outer strides must be 16-byte aligned.
+        output_alignment = max(16 // output_meta.dtype.itemsize, 1)
+        output_stride[-2] = (
+            ceildiv(logical_output_size[-1], output_alignment) * output_alignment
+        )
     layout = ir.FixedLayout(
         gemm_args[mat1_index].get_device_or_error(),
         output_meta.dtype,
-        output_size,
-        ir.convert_shape_to_inductor(output_meta.stride()),
+        logical_output_size,
+        output_stride,
     )
     gemm_input_nodes = [
         ir.TemplateBuffer.realize_template_input(arg) for arg in gemm_args
@@ -486,12 +561,18 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         aux_out_start + len(aux_input_nodes) if local_reduce_input_nodes else None
     )
     epilogue_arg_kinds = infer_flex_gemm_epilogue_arg_kinds(
-        gemm_op, epilogue_input_nodes, output_size
+        gemm_op, epilogue_input_nodes, physical_output_size
     )
+    if main_transform is not None and any(
+        not grouped_main_capture_supported(kind, arg.get_dtype() is torch.bool)
+        for arg, kind in zip(epilogue_input_nodes, epilogue_arg_kinds, strict=True)
+    ):
+        raise NotImplementedError(FLEX_GEMM_GROUPED_MAIN_CAPTURE_ERROR)
     log_flex_gemm_artifact(
         "lowering_plan",
         lambda: format_flex_gemm_lowering_plan(
-            output_size,
+            logical_output_size,
+            physical_output_size,
             output_meta.dtype,
             tuple(
                 zip(
@@ -505,8 +586,8 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         ),
         lowering_name=subgraph.name,
     )
-    template_local_reduce = FlexGemmEpilogueLocalReduceConfig.from_reduction_plan(
-        epilogue_analysis.reduction_plan, local_reduce_out_index
+    template_local_reduce = FlexGemmEpilogueLocalReduceConfig.from_output_plan(
+        outputs.local_reduce, local_reduce_out_index
     )
     epilogue_name, epilogue_source = materialize_flex_gemm_epilogue(
         subgraph.graph_module,
@@ -520,12 +601,13 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         lowering_name=subgraph.name,
         verbose=True,
     )
-    quack_config_keys = flex_gemm_config_keys_for_local_reduce(
+    quack_config_keys = flex_gemm_config_keys(
         layout.device,
         gemm_args[mat1_index].get_size()[-2],
         gemm_args[mat2_index].get_size()[-1],
         epilogue_analysis.required_geometries,
         tuned,
+        main_transform,
         explicit_config,
     )
     log_flex_gemm_artifact(
@@ -558,8 +640,11 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
                 quack_config_key=quack_config_key,
                 epilogue_arg_indices=epilogue_arg_indices,
                 epilogue_arg_kinds=epilogue_arg_kinds,
-                aux_out_indices=aux_out_indices,
-                local_reduce=template_local_reduce,
+                outputs=FlexGemmEpilogueOutputConfig(
+                    aux_out_indices=aux_out_indices,
+                    local_reduce=template_local_reduce,
+                    main_transform=main_transform,
+                ),
             ),
         )
         if error is not None:

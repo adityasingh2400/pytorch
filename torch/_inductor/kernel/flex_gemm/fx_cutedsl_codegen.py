@@ -21,7 +21,12 @@ from torch._inductor.codegen.cutedsl.cutedsl_op_overrides import (
 )
 from torch._inductor.kernel import gemm_epilogue_analysis as _epilogue_analysis
 from torch._inductor.kernel.flex_gemm.constraints import (
+    FLEX_GEMM_CHUNKED_GROUPED_REDUCE_ERROR,
+    FLEX_GEMM_GROUPED_MAIN_COMPOSITION_ERROR,
+    FLEX_GEMM_GROUPED_MAIN_SHAPE_ERROR,
+    FLEX_GEMM_MAIN_OUTPUT_SHAPE_ERROR,
     FLEX_GEMM_OUTPUT_TENSOR_ERROR,
+    FlexGemmGroupedMainOutputTransform,
     FlexGemmLocalReduceGeometry,
     LOCAL_REDUCE_AUX_TENSORSSA_ERROR,
     LOCAL_REDUCE_COMBINE_FN_SUFFIX,
@@ -40,13 +45,17 @@ from torch._inductor.kernel.flex_gemm.quack_reductions import (
     _local_reduce_store_arg,
     FlexGemmPhysicalReduction,
     GroupedTensorSSALayout,
+    guarded_int,
     is_shape_preserving_pointwise_node,
     lower_full_scalar,
     lower_getitem,
+    lower_grouped_n_select,
+    lower_grouped_n_split,
     lower_prepare_softmax_online,
     lower_squeeze,
     lower_tensorssa_reduce,
     lower_view_or_reshape,
+    tensor_meta_shape,
 )
 from torch._inductor.kernel.gemm_epilogue import (
     GemmReductionPlan,
@@ -54,6 +63,8 @@ from torch._inductor.kernel.gemm_epilogue import (
     NormalizedGetItem,
     NormalizedPrepareSoftmax,
     NormalizedReduction,
+    NormalizedSelect,
+    NormalizedSplit,
     NormalizedSqueeze,
     NormalizedUnsupportedReduction,
     NormalizedView,
@@ -62,6 +73,7 @@ from torch._inductor.kernel.gemm_epilogue_codegen import (
     GemmEpilogueCuteDSLKernel,
     GemmEpilogueCuteDSLOpOverrides,
 )
+from torch._inductor.kernel.gemm_epilogue_utils import statically_known_shape_equal
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.value_ranges import ValueRanges
@@ -72,11 +84,50 @@ FlexGemmLocalReduceAnalysis = _epilogue_analysis.GemmLocalReduceAnalysis
 FlexGemmLocalReduceMatch = _epilogue_analysis.GemmLocalReduceMatch
 FlexGemmLocalReduceStore = _epilogue_analysis.GemmLocalReduceStore
 FlexGemmOutputLocalReducePlan = _epilogue_analysis.GemmOutputLocalReducePlan
-FlexGemmOutputPlan = _epilogue_analysis.GemmOutputPlan
+
+
+@dataclasses.dataclass(frozen=True)
+class FlexGemmOutputPlan(_epilogue_analysis.GemmOutputPlan):
+    """Extend the shared GEMM output plan with a FlexGEMM main transform."""
+
+    main_transform: FlexGemmGroupedMainOutputTransform | None = None
 
 
 FlexGemmCuteDSLKernel = GemmEpilogueCuteDSLKernel
-FlexGemmCuteDSLOpOverrides = GemmEpilogueCuteDSLOpOverrides
+
+
+class FlexGemmCuteDSLOpOverrides(GemmEpilogueCuteDSLOpOverrides):
+    """Keep grouped-main scalar expressions scalar during FlexGEMM emission."""
+
+    @staticmethod
+    def where(condition: Any, a: Any, b: Any) -> Any:
+        if any(
+            GemmEpilogueCuteDSLOpOverrides._is_tensor_like(value)
+            for value in (condition, a, b)
+        ):
+            return GemmEpilogueCuteDSLOpOverrides.where(condition, a, b)
+        result_expr = (
+            f"({GemmEpilogueCuteDSLOpOverrides._as_expr(a)} if "
+            f"{GemmEpilogueCuteDSLOpOverrides._as_expr(condition)} else "
+            f"{GemmEpilogueCuteDSLOpOverrides._as_expr(b)})"
+        )
+        cse_vars = tuple(
+            GemmEpilogueCuteDSLOpOverrides._get_cse_var(value)
+            for value in (a, b, condition)
+        )
+        if all(value is None for value in cse_vars):
+            return result_expr
+        dtype, bounds = GemmEpilogueCuteDSLOpOverrides._extract_dtype_and_bounds(
+            a, b, condition
+        )
+        result = V.kernel.cse.generate(
+            V.kernel.body,
+            result_expr,
+            bounds=bounds,
+            dtype=dtype if dtype is not None else torch.int32,
+        )
+        result.is_scalar_expr = True
+        return result
 
 
 def tuple_output_plan(
@@ -122,7 +173,11 @@ def tuple_output_plan(
         )
     feed_main_plan = analysis.feed_main_output_plan(output, aux_outputs)
     if feed_main_plan is not None:
-        return feed_main_plan
+        return FlexGemmOutputPlan(
+            feed_main_plan.output,
+            feed_main_plan.aux_outputs,
+            feed_main_plan.local_reduce,
+        )
     return FlexGemmOutputPlan(output, aux_outputs)
 
 
@@ -144,8 +199,208 @@ def output_plan(
     if not isinstance(output_value, torch.fx.Node):
         raise NotImplementedError("FlexGEMM expects one tensor output")
     feed_main_plan = local_reduce.feed_main_output_plan(output_value)
-    return (
-        FlexGemmOutputPlan(output_value) if feed_main_plan is None else feed_main_plan
+    if feed_main_plan is None:
+        return FlexGemmOutputPlan(output_value)
+    return FlexGemmOutputPlan(
+        feed_main_plan.output,
+        feed_main_plan.aux_outputs,
+        feed_main_plan.local_reduce,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupedMainLaneMatch:
+    """Describe one grouped-main spelling before complete validation."""
+
+    source: torch.fx.Node
+    group: int
+    chunked: bool
+    indices: tuple[int, ...]
+    layout_node: torch.fx.Node | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class GroupedMainOutputMatch:
+    """Hold one complete grouped-main match until analysis commits it."""
+
+    transform: FlexGemmGroupedMainOutputTransform
+    select_indices: dict[torch.fx.Node, int]
+    grouped_tensors: dict[torch.fx.Node, FlexGemmLocalReduceGeometry]
+
+
+def canonical_grouped_main_source(
+    node: torch.fx.Node,
+    gemm: torch.fx.Node,
+    local_reduce: FlexGemmLocalReduceAnalysis,
+) -> torch.fx.Node:
+    """Find one lane's GEMM provenance through single-input pointwise wrappers."""
+    while node is not gemm and is_shape_preserving_pointwise_node(node):
+        inputs = [
+            arg
+            for arg in iter_fx_node_inputs((node.args, node.kwargs))
+            if local_reduce.graph.depends_on(arg, gemm)
+        ]
+        if len(inputs) != 1:
+            break
+        node = inputs[0]
+    return node
+
+
+def match_grouped_main_lane(
+    node: torch.fx.Node,
+    gemm: torch.fx.Node,
+    gemm_shape: tuple[Any, ...] | None,
+    local_reduce: FlexGemmLocalReduceAnalysis,
+) -> GroupedMainLaneMatch | None:
+    """Match one grouped-N split/getitem or view/select lane."""
+    if gemm_shape is None:
+        return None
+    normalized = local_reduce.graph.normalized_nodes.get(node)
+
+    if isinstance(normalized, NormalizedGetItem):
+        split = normalized.source
+        split_normalized = local_reduce.graph.normalized_nodes.get(split)
+        if not isinstance(split_normalized, NormalizedSplit):
+            return None
+        shape = tensor_meta_shape(split_normalized.source)
+        if (
+            shape is None
+            or len(shape) != 2
+            or not statically_known_shape_equal(shape, gemm_shape)
+            or not local_reduce.graph.depends_on(split_normalized.source, gemm)
+            or not isinstance(shape[-1], int)
+            or split_normalized.dim not in (-1, 1)
+        ):
+            return None
+        split_size = guarded_int(split_normalized.split_size)
+        if split_size is None or split_size <= 0 or shape[-1] % split_size != 0:
+            return None
+        group = shape[-1] // split_size
+        if group <= 1:
+            return None
+        return GroupedMainLaneMatch(
+            source=split_normalized.source,
+            group=group,
+            chunked=True,
+            indices=(normalized.index,),
+            layout_node=split,
+        )
+
+    if not isinstance(normalized, NormalizedSelect):
+        return None
+    view = normalized.source
+    view_normalized = local_reduce.graph.normalized_nodes.get(view)
+    shape = tensor_meta_shape(view)
+    if (
+        not isinstance(view_normalized, NormalizedView)
+        or not local_reduce.graph.depends_on(view_normalized.source, gemm)
+        or shape is None
+        or len(shape) != 3
+        or not statically_known_shape_equal((shape[0], shape[1] * shape[2]), gemm_shape)
+        or not -len(shape) <= normalized.dim < len(shape)
+    ):
+        return None
+    index = guarded_int(normalized.index)
+    if index is None:
+        return None
+    dim = normalized.dim % len(shape)
+    if dim == 1:
+        group = guarded_int(shape[1])
+        if group is None or group <= 1:
+            return None
+        chunked = True
+        layout_node = view
+    elif dim == len(shape) - 1:
+        grouped_layout = local_reduce.grouped_tensors.get(view)
+        if grouped_layout is None or grouped_layout.axis != 1:
+            return None
+        group = grouped_layout.group
+        chunked = False
+        layout_node = None
+    else:
+        return None
+    return GroupedMainLaneMatch(
+        source=view_normalized.source,
+        group=group,
+        chunked=chunked,
+        indices=(index,),
+        layout_node=layout_node,
+    )
+
+
+def collect_grouped_main_lanes(
+    output: torch.fx.Node,
+    gemm: torch.fx.Node,
+    local_reduce: FlexGemmLocalReduceAnalysis,
+) -> list[tuple[torch.fx.Node, GroupedMainLaneMatch]] | None:
+    """Collect grouped lane leaves without mutating analysis state."""
+    gemm_shape = tensor_meta_shape(gemm)
+    lanes: list[tuple[torch.fx.Node, GroupedMainLaneMatch]] = []
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    stack: list[Any] = [output]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, torch.fx.Node) or node in seen:
+            continue
+        seen.add(node)
+        match = match_grouped_main_lane(node, gemm, gemm_shape, local_reduce)
+        if match is not None:
+            lanes.append((node, match))
+            continue
+        if node is gemm or (
+            node in local_reduce.grouped_tensors
+            and local_reduce.graph.depends_on(node, gemm)
+        ):
+            return None
+        stack.extend(reversed(tuple(iter_fx_node_inputs((node.args, node.kwargs)))))
+    return lanes or None
+
+
+def grouped_main_output_match(
+    output: torch.fx.Node,
+    gemm: torch.fx.Node,
+    local_reduce: FlexGemmLocalReduceAnalysis,
+) -> GroupedMainOutputMatch | None:
+    """Validate a complete grouped main output and stage its node plans."""
+    collected = collect_grouped_main_lanes(output, gemm, local_reduce)
+    if collected is None:
+        return None
+    first = collected[0][1]
+    source = canonical_grouped_main_source(first.source, gemm, local_reduce)
+    indices: OrderedSet[int] = OrderedSet()
+    select_indices: dict[torch.fx.Node, int] = {}
+    grouped_tensors: dict[torch.fx.Node, FlexGemmLocalReduceGeometry] = {}
+    for node, match in collected:
+        if (
+            canonical_grouped_main_source(match.source, gemm, local_reduce)
+            is not source
+            or match.group != first.group
+            or match.chunked != first.chunked
+        ):
+            return None
+        for index in match.indices:
+            if not -first.group <= index < first.group:
+                return None
+            indices.add(index % first.group)
+        if isinstance(local_reduce.graph.normalized_nodes.get(node), NormalizedSelect):
+            select_indices[node] = match.indices[0] % first.group
+        if match.layout_node is not None:
+            grouped_tensors[match.layout_node] = FlexGemmLocalReduceGeometry(
+                group=match.group, axis=1
+            )
+    if indices != OrderedSet(range(first.group)):
+        return None
+    gemm_meta = gemm.meta.get("val")
+    output_meta = output.meta.get("val")
+    if gemm_meta is None or output_meta is None or len(gemm_meta.shape) != 2:
+        return None
+    expected_shape = (gemm_meta.shape[0], gemm_meta.shape[1] // first.group)
+    if not statically_known_shape_equal(output_meta.shape, expected_shape):
+        raise NotImplementedError(FLEX_GEMM_GROUPED_MAIN_SHAPE_ERROR)
+    return GroupedMainOutputMatch(
+        FlexGemmGroupedMainOutputTransform(group=first.group, chunked=first.chunked),
+        select_indices,
+        grouped_tensors,
     )
 
 
@@ -157,19 +412,58 @@ class FlexGemmEpilogueAnalysis:
         gemm: The validated GEMM node shared by lowering and emission.
         outputs: Classification of main, auxiliary, and local-reduction outputs.
         local_reduce: Grouped layouts and local-reduction matches from the FX graph.
+        grouped_select_indices: Select indices committed after grouped validation.
     """
 
     gemm: torch.fx.Node
     outputs: FlexGemmOutputPlan
     local_reduce: FlexGemmLocalReduceAnalysis
+    grouped_select_indices: dict[torch.fx.Node, int] = dataclasses.field(
+        default_factory=dict
+    )
 
     @classmethod
     def from_graph_module(
         cls, graph_module: torch.fx.GraphModule, gemm: torch.fx.Node
     ) -> "FlexGemmEpilogueAnalysis":
-        """Run the one-pass local-reduction analysis and classify graph outputs."""
+        """Analyze grouped values and classify logical output consumers."""
         local_reduce = FlexGemmLocalReduceAnalysis.from_graph_module(graph_module)
-        return cls(gemm, output_plan(graph_module, local_reduce), local_reduce)
+        outputs = output_plan(graph_module, local_reduce)
+        grouped_main = grouped_main_output_match(outputs.output, gemm, local_reduce)
+        grouped_select_indices: dict[torch.fx.Node, int] = {}
+        if grouped_main is not None:
+            if outputs.aux_outputs or outputs.local_reduce is not None:
+                raise NotImplementedError(FLEX_GEMM_GROUPED_MAIN_COMPOSITION_ERROR)
+            if grouped_main.transform.chunked and any(
+                local_reduce.graph.depends_on(outputs.output, reduced)
+                for reduced in local_reduce.matches
+            ):
+                raise NotImplementedError(FLEX_GEMM_CHUNKED_GROUPED_REDUCE_ERROR)
+            local_reduce.grouped_tensors.update(grouped_main.grouped_tensors)
+            grouped_select_indices = grouped_main.select_indices
+            outputs = dataclasses.replace(
+                outputs, main_transform=grouped_main.transform
+            )
+        else:
+            # TODO: Consider DCE before analysis if dead grouped selects become common.
+            if any(
+                isinstance(normalized, NormalizedSelect)
+                and normalized.source in local_reduce.grouped_tensors
+                and local_reduce.grouped_tensors[normalized.source].axis == 1
+                for normalized in local_reduce.graph.normalized_nodes.values()
+            ):
+                raise NotImplementedError(
+                    "FlexGEMM grouped selects must form a complete grouped main output"
+                )
+            output_shape = tensor_meta_shape(outputs.output)
+            gemm_shape = tensor_meta_shape(gemm)
+            if (
+                output_shape is None
+                or gemm_shape is None
+                or not statically_known_shape_equal(output_shape, gemm_shape)
+            ):
+                raise NotImplementedError(FLEX_GEMM_MAIN_OUTPUT_SHAPE_ERROR)
+        return cls(gemm, outputs, local_reduce, grouped_select_indices)
 
     @property
     def required_geometries(self) -> tuple[FlexGemmLocalReduceGeometry, ...]:
@@ -179,6 +473,13 @@ class FlexGemmEpilogueAnalysis:
         )
         if self.outputs.local_reduce is not None:
             geometries.add(self.outputs.local_reduce.match.geometry)
+        if self.outputs.main_transform is not None:
+            geometries.add(
+                FlexGemmLocalReduceGeometry(
+                    group=self.outputs.main_transform.group,
+                    axis=1,
+                )
+            )
         return tuple(geometries)
 
     @property
@@ -270,13 +571,17 @@ class FlexGemmEpilogueEmitter:
         self.gemm = analysis.gemm
         self.graph = analysis.local_reduce.graph
         self.outputs = analysis.outputs
+        self.grouped_select_indices = analysis.grouped_select_indices
         self.kernel = FlexGemmCuteDSLKernel()
         self.env: dict[torch.fx.Node, Any] = {
             self.gemm: CuteDSLCSEVariable(
                 "acc", ValueRanges.unknown(), dtype=torch.float32, shape=(1,)
             )
         }
-        self.grouped_tensors = dict(analysis.local_reduce.grouped_tensors)
+        self.grouped_tensors = {
+            node: GroupedTensorSSALayout(group=layout.group, axis=layout.axis)
+            for node, layout in analysis.local_reduce.grouped_tensors.items()
+        }
         self.active_grouped_layouts = OrderedSet(
             GroupedTensorSSALayout(group=geometry.group, axis=geometry.axis)
             for geometry in analysis.required_geometries
@@ -321,6 +626,7 @@ class FlexGemmEpilogueEmitter:
                 ValueRanges.unknown(),
                 dtype=physical_dtype,
                 shape=(1,),
+                is_scalar_expr=self.outputs.main_transform is not None,
             )
             if logical_dtype != physical_dtype:
                 self.env[node] = FlexGemmCuteDSLOpOverrides.to_dtype(
@@ -417,6 +723,20 @@ class FlexGemmEpilogueEmitter:
                 if lowered is not None:
                     self.env[node] = lowered
                     self.propagate_physical_reduction(node, normalized.source)
+                    return
+            case NormalizedSplit():
+                lowered = lower_grouped_n_split(
+                    node, normalized, self.env, self.kernel, self.grouped_tensors
+                )
+                if lowered is not None:
+                    self.env[node] = lowered
+                    return
+            case NormalizedSelect():
+                index = self.grouped_select_indices.get(node)
+                if index is not None:
+                    self.env[node] = lower_grouped_n_select(
+                        normalized, index, self.env, self.kernel
+                    )
                     return
             case NormalizedGetItem():
                 lowered = lower_getitem(node, normalized, self.env, self.store_sources)
