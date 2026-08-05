@@ -21,11 +21,12 @@ from torch._higher_order_ops.flex_gemm import (
     FLEX_GEMM_OP_SPECS,
 )
 from torch._inductor import config
+from torch._inductor.kernel.gemm_epilogue_utils import statically_known_equal
 from torch.utils._ordered_set import OrderedSet
 
 from ... import ir
 from ...ir import IRNode, TensorBox
-from ...lowering import empty_strided, process_subgraph_nodes, register_lowering
+from ...lowering import empty_strided, full, process_subgraph_nodes, register_lowering
 from ...utils import ceildiv, has_free_symbols
 from ...virtualized import V
 from .constraints import (
@@ -33,6 +34,7 @@ from .constraints import (
     FLEX_GEMM_GROUPED_MAIN_CAPTURE_ERROR,
     FLEX_GEMM_GROUPED_MAIN_COMPOSITION_ERROR,
     flex_gemm_local_reduce_config_error,
+    flex_gemm_output_config_supported,
     FlexGemmGroupedMainOutputTransform,
     grouped_main_capture_supported,
     grouped_main_output_config_supported,
@@ -53,6 +55,7 @@ from .debug import (
     format_flex_gemm_selection,
     log_flex_gemm_artifact,
 )
+from .output_layout import FlexGemmOutputStorageLayout, output_layout_supports_config
 
 
 if TYPE_CHECKING:
@@ -193,7 +196,7 @@ def allocate_flex_gemm_aux_outs(
     *,
     column_major: bool = False,
 ) -> tuple[TensorBox, ...]:
-    """Allocate aux output buffers in their logical matrix orientation."""
+    """Allocate auxiliary buffers with their requested dense strides."""
     outs = []
     for aux_meta in aux_metas:
         size = ir.convert_shape_to_inductor(aux_meta.shape)
@@ -231,11 +234,9 @@ def flex_gemm_ordered_outputs(result, aux_outs, local_reduce_outs, local_reduce_
             raise AssertionError("FlexGEMM expects at most one local-reduce output")
 
 
-def flex_gemm_local_reduce_metas(local_reduce) -> tuple[Any, ...]:
+def flex_gemm_local_reduce_metas(store) -> tuple[Any, ...]:
     """Return metadata for the optional compressed local-reduce output."""
-    if local_reduce is None or local_reduce.store is None:
-        return ()
-    return (local_reduce.store.node.meta["val"],)
+    return () if store is None else (store.node.meta["val"],)
 
 
 def flex_gemm_autotune_view_input(node: ir.ReinterpretView) -> torch.Tensor:
@@ -286,6 +287,8 @@ def flex_gemm_config_keys(
     main_transform: FlexGemmGroupedMainOutputTransform | None = None,
     explicit_config: dict[str, Any] | None = None,
     swap_ab_alignment: int = 1,
+    local_reduce_output_layout: FlexGemmOutputStorageLayout | None = None,
+    local_reduce_output_geometry: Any | None = None,
     local_reduce_feeds_main: bool = False,
 ) -> tuple[tuple[Any, ...], ...]:
     """Select QuACK config keys after applying grouped-layout config constraints.
@@ -341,6 +344,18 @@ def flex_gemm_config_keys(
             raise NotImplementedError(
                 "FlexGEMM grouped main outputs do not support swap_ab configs"
             )
+    candidate_configs = tuple(
+        config
+        for config in candidate_configs
+        if output_layout_supports_config(
+            local_reduce_output_layout, config, local_reduce_output_geometry
+        )
+    )
+    if not candidate_configs:
+        raise NotImplementedError(
+            "FlexGEMM QUACK config constraints are incompatible with "
+            f"output layout {local_reduce_output_layout!r}"
+        )
     if local_reduce_feeds_main:
         candidate_configs = tuple(
             config for config in candidate_configs if not config.swap_ab
@@ -353,17 +368,14 @@ def flex_gemm_config_keys(
     if not tuned:
         default_key = default_gemm_config_key(device, m, n, candidate_configs)
         default_config = gemm_config_from_key(default_key)
-        if all(
-            validate_flex_gemm_local_reduce_config(
-                default_config,
-                geometry.group,
-                geometry.axis,
-                allow_swap_ab=allow_local_reduce_swap_ab,
-            )
-            for geometry in local_reduce_geometries
-        ) and (
-            main_transform is None
-            or grouped_main_output_config_supported(default_config, n)
+        if flex_gemm_output_config_supported(
+            default_config,
+            n,
+            local_reduce_geometries,
+            main_transform,
+            local_reduce_output_layout,
+            local_reduce_output_geometry,
+            allow_local_reduce_swap_ab=allow_local_reduce_swap_ab,
         ):
             return (default_key,)
 
@@ -529,6 +541,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         problem_report,
         lowering_name=subgraph.name,
     )
+    explicit_swap_ab = explicit_config_swaps_ab(explicit_config)
     # This is where we figure out what the fx-graph body is doing
     epilogue_analysis = analyze_flex_gemm_epilogue(subgraph.graph_module, gemm_fx_node)
     log_flex_gemm_artifact(
@@ -553,8 +566,9 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             else LOCAL_REDUCE_DENSE_MM_SCOPE_ERROR
         )
         raise NotImplementedError(error)
-    local_reduce_store = (
-        None if outputs.local_reduce is None else outputs.local_reduce.store
+    local_reduce_store = outputs.local_reduce_store
+    local_reduce_layout = (
+        None if local_reduce_store is None else local_reduce_store.output_layout
     )
     output_meta = outputs.output.meta.get("val")
     if output_meta is None:
@@ -576,7 +590,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     aux_metas = validate_flex_gemm_aux_outputs(
         gemm_op, outputs.aux_outputs, physical_output_size
     )
-    local_reduce_metas = flex_gemm_local_reduce_metas(outputs.local_reduce)
+    local_reduce_metas = flex_gemm_local_reduce_metas(local_reduce_store)
     output_stride = ir.convert_shape_to_inductor(output_meta.stride())
     if main_transform is not None:
         # Grouped-main uses TMA stores, whose outer strides must be 16-byte aligned.
@@ -590,7 +604,6 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         logical_output_size,
         output_stride,
     )
-    explicit_swap_ab = explicit_config_swaps_ab(explicit_config)
     swap_ab_alignment = max(
         16 // dtype.itemsize
         for dtype in (
@@ -607,11 +620,28 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         ir.TemplateBuffer.realize_template_input(arg) for arg in epilogue_args
     ]
     aux_outs = allocate_flex_gemm_aux_outs(aux_metas, gemm_args[mat1_index])
-    local_reduce_outs = allocate_flex_gemm_aux_outs(
-        local_reduce_metas,
-        gemm_args[mat1_index],
-        column_major=explicit_swap_ab,
-    )
+    zero_init_local_reduce = False
+    if local_reduce_store is not None and local_reduce_store.output_layout is not None:
+        zero_init_local_reduce = not statically_known_equal(
+            local_reduce_store.node.meta["val"].numel(),
+            local_reduce_store.value_node.meta["val"].numel(),
+        )
+    if zero_init_local_reduce:
+        local_reduce_outs = tuple(
+            full(
+                ir.convert_shape_to_inductor(meta.shape),
+                0,
+                dtype=meta.dtype,
+                device=gemm_args[mat1_index].get_device_or_error(),
+            )
+            for meta in local_reduce_metas
+        )
+    else:
+        local_reduce_outs = allocate_flex_gemm_aux_outs(
+            local_reduce_metas,
+            gemm_args[mat1_index],
+            column_major=explicit_swap_ab and local_reduce_layout is None,
+        )
     aux_input_nodes = [
         ir.TemplateBuffer.realize_template_input(aux_out) for aux_out in aux_outs
     ]
@@ -654,6 +684,8 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             ),
             aux_metas,
             local_reduce_metas,
+            local_reduce_layout=local_reduce_layout,
+            zero_init_local_reduce=zero_init_local_reduce,
             swap_ab_alignment=swap_ab_alignment,
         ),
         lowering_name=subgraph.name,
@@ -661,6 +693,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
     template_local_reduce = FlexGemmEpilogueLocalReduceConfig.from_output_plan(
         outputs.local_reduce,
         local_reduce_out_index,
+        output_layout=local_reduce_layout,
         swap_ab=explicit_swap_ab,
     )
     epilogue_name, epilogue_source = materialize_flex_gemm_epilogue(
@@ -685,6 +718,12 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         main_transform,
         explicit_config,
         swap_ab_alignment=swap_ab_alignment,
+        local_reduce_output_layout=local_reduce_layout,
+        local_reduce_output_geometry=(
+            None
+            if outputs.local_reduce is None
+            else outputs.local_reduce.match.geometry
+        ),
         local_reduce_feeds_main=(
             outputs.local_reduce is not None and outputs.local_reduce.feeds_main
         ),
